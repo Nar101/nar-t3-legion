@@ -27,8 +27,8 @@ jobs:
           [IO.File]::WriteAllText("$h/.claude/CLAUDE.md", "# 我的规则`r`n- 结尾有空格  ")
           $old = (Get-FileHash "$h/.claude/CLAUDE.md").Hash
           function legion { $out = node "./bin/legion.mjs" @args; if ($LASTEXITCODE) { throw "legion $args 没成" }; $out }
-          $code = ((legion setup --caps examples/caps.json) -join "`n" | Select-String "--write (\w+)").Matches[0].Groups[1].Value
-          legion setup --caps examples/caps.json --write $code
+          $code = ((legion setup --caps examples/sample-providers.json) -join "`n" | Select-String "--write (\w+)").Matches[0].Groups[1].Value
+          legion setup --caps examples/sample-providers.json --write $code
           legion doctor
           legion start examples/first-run.json --quota codex=ok
           $code = ((legion uninstall) -join "`n" | Select-String "--write (\w+)").Matches[0].Groups[1].Value
