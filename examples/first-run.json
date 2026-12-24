@@ -1,0 +1,15 @@
+{
+  "goal": "试跑：确认能把活派给另一个模型，并且能收回来",
+  "project": "..",
+  "tasks": [
+    {
+      "id": "hello",
+      "title": "试跑",
+      "role": "execute",
+      "goal": "读 models.json，数一数 roles 里有几种活，再说出 backend 这一种排在第一的是谁。",
+      "materials": ["models.json"],
+      "done": "给出数字和名字，并说明你是哪个模型",
+      "priority": "low"
+    }
+  ]
+}

@@ -1,0 +1,35 @@
+{
+  "asOf": "2026-12-24",
+  "note": "模型档案。families 写每个模型拿手什么、给它派活时要交代什么；roles 写每种活先找谁、找不到再找谁。先后来自作者自己的使用，不是排行榜。可以按你的经验改，改完重新跑一次 setup。",
+  "families": {
+    "opus":     { "vendor": "anthropic", "match": "^claude-opus-",       "fit": "精细的画面和动效，复杂的前端页面，独立出方案", "brief": "给原始要求和限制，让它指出要求里互相矛盾的地方。" },
+    "sonnet":   { "vendor": "anthropic", "match": "^claude-sonnet-",     "fit": "照着设计稿写前端页面，逐字逐句改稿，当第二位审查", "brief": "给设计稿、组件规范和状态，限定改动范围，要求真的点一遍。" },
+    "haiku":    { "vendor": "anthropic", "match": "^claude-haiku-",      "fit": "短材料的简单分类", "brief": "给固定的选项，拿不准的交回来，不让它猜。" },
+    "astra":    { "vendor": "openai",    "match": "^gpt-[\\d.]+-astra$", "fit": "查了很久还没好的故障，牵连很多文件的改动", "brief": "给能改的清单、不能做的事和停下来的条件。每一轮要给新的证据。" },
+    "sol":      { "vendor": "openai",    "match": "^gpt-[\\d.]+-sol$",   "fit": "后端和脚本，查一手资料，归纳证据，审代码", "brief": "给需求编号、相关文件、失败的例子和预期结果。" },
+    "terra":    { "vendor": "openai",    "match": "^gpt-[\\d.]+-terra$", "fit": "核对材料，打开网页一步步点，跑测试", "brief": "给起点、操作顺序和成功时的画面。看截图的活，先把截图备好。" },
+    "luna":     { "vendor": "openai",    "match": "^gpt-[\\d.]+-luna$",  "fit": "大量、规则明确的抽取和分类", "brief": "给字段定义、正反例和“不知道”这个选项。" },
+    "neon":     { "vendor": "google",    "match": "^gemini-[\\d.]+-neon$",     "fit": "想方案，写文案，替第一次来的人先看一遍", "brief": "不要附上作者的解释，让它写出哪里看不懂、哪里缺依据。" },
+    "carbon":   { "vendor": "google",    "match": "^gemini-[\\d.]+-carbon$",   "fit": "疑难问题换一家再看，中文创意", "brief": "给互相矛盾的证据，要求找出一条能推翻现有结论的反例。" },
+    "helium":   { "vendor": "google",    "match": "^gemini-([\\d.]+-)?helium$", "fit": "按模板处理、还需要一点语义判断的活", "brief": "固定输出格式，拿不准的和漏掉的分开写。" },
+    "hydrogen": { "vendor": "google",    "match": "^gemini-[\\d.]+-hydrogen$", "fit": "模板定好以后，批量整理", "brief": "给一份做好的样例，照着做。" },
+    "grok":     { "vendor": "xai",       "match": "^grok-",              "fit": "查公开讨论，看大家怎么说", "brief": "只给公开的问题和网址，每条结论附原帖链接。" }
+  },
+  "roles": {
+    "execute":       { "use": "核对材料、点页面、跑测试",             "effort": "medium", "from": ["terra", "sol", "sonnet", "neon", "opus", "astra"] },
+    "ui":            { "use": "照设计稿写前端页面",                   "effort": "medium", "from": ["sonnet", "sol", "opus", "neon", "astra"] },
+    "visual":        { "use": "精细的画面和动效",                     "effort": "high",   "from": ["opus", "astra", "sonnet", "neon", "sol"] },
+    "backend":       { "use": "后端、脚本、已经定位的修复",           "effort": "medium", "from": ["sol", "sonnet", "astra", "opus", "neon"] },
+    "hard":          { "use": "疑难故障、牵连很多文件的改动",         "effort": "high",   "from": ["astra", "opus", "carbon", "sol", "sonnet", "neon"] },
+    "second-look":   { "use": "疑难问题换一家再看",                   "effort": "high",   "from": ["carbon", "opus", "astra", "neon", "sol", "sonnet"] },
+    "plan":          { "use": "独立出一份方案",                       "effort": "high",   "from": ["neon", "opus", "astra", "carbon", "sol", "sonnet"] },
+    "writing":       { "use": "写文案、改稿",                         "effort": "medium", "from": ["neon", "sonnet", "opus", "sol"] },
+    "fresh-eyes":    { "use": "替第一次来的人先看一遍",               "effort": "high",   "from": ["neon", "sol", "sonnet", "opus"] },
+    "research":      { "use": "查一手资料，归纳证据",                 "effort": "medium", "from": ["sol", "neon", "sonnet", "opus", "astra"] },
+    "public":        { "use": "查公开讨论，只给公开材料",             "effort": "medium", "from": ["grok", "sol", "neon", "sonnet"] },
+    "batch":         { "use": "模板定好以后批量整理",                 "effort": "medium", "from": ["hydrogen", "helium", "luna", "haiku", "terra", "sol", "sonnet", "neon"] },
+    "review":        { "use": "审查，只看不改",                       "effort": "high",   "from": ["sol", "sonnet", "opus", "astra", "neon"] },
+    "review-second": { "use": "高风险时的第二家审查，必须是另一家公司", "effort": "high",   "from": ["sonnet", "sol", "opus", "neon", "carbon", "astra"] }
+  },
+  "reserve": { "urgent": 0, "normal": 8, "low": 20 }
+}

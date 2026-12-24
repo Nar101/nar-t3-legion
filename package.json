@@ -1,0 +1,11 @@
+{
+  "name": "ai-legion",
+  "version": "0.1.0",
+  "private": true,
+  "description": "在 T3 Code 里指挥几家 AI 一起干活的一套规矩，和一个替你检查的小程序",
+  "type": "module",
+  "bin": { "legion": "bin/legion.mjs" },
+  "scripts": { "test": "node --test" },
+  "engines": { "node": ">=20" },
+  "license": "MIT"
+}
