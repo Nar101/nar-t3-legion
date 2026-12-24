@@ -3,7 +3,7 @@
 import { execSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
-  copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
+  chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -98,9 +98,8 @@ export function available(models, caps) {
     found[family] = list.filter((x) => x.model === list[0].model);
   }
   // 同一种入口登录了几个账号时，额度必须对得上名字才算数
-  const accounts = new Map();
-  for (const p of caps.providers) accounts.set(p.driverKind ?? "", (accounts.get(p.driverKind ?? "") ?? 0) + 1);
-  for (const e of Object.values(found).flat()) e.only = accounts.get(e.driver) === 1;
+  const same = (e, test) => caps.providers.filter((p) => (p.driverKind ?? "") === e.driver && test(p)).length === 1;
+  for (const e of Object.values(found).flat()) Object.assign(e, { only: same(e, () => true), named: same(e, (p) => (p.displayName ?? "") === e.name) });
   return found;
 }
 
@@ -148,7 +147,7 @@ export function readLimits(run = () => execSync("t3 usage limits", { encoding: "
 export function remaining(entry, limits, manual = {}, now = Date.now()) {
   if (Object.hasOwn(manual, entry.instance)) return manual[entry.instance];
   const same = (limits?.accounts ?? []).filter((a) => a.driver === entry.driver);
-  const named = same.filter((a) => entry.name && a.displayName === entry.name);
+  const named = same.filter((a) => entry.name && entry.named && a.displayName === entry.name);
   const account = same.length === 1 && entry.only ? same[0] : named.length === 1 ? named[0] : null;
   if (!account) return null;
   const windows = (account.limits?.windows ?? []).filter((w) =>
@@ -161,12 +160,11 @@ const enough = (left, line) => left === "ok" || (left !== null && left > line);
 
 // 用户说过的额度记 5 小时，过了要重新问；能自动读到的以读到的为准
 const quotaFile = () => join(STATE, "quota.json");
-function quotaNow(opts, table) {
+function quotaNow(opts, table, limits) {
   const known = [...new Set(Object.values(table.found).flat().map((e) => e.instance))];
   const told = opts.quota ? parseQuota(opts.quota, known) : {};
   const saved = existsSync(quotaFile()) ? readJson(quotaFile(), "额度记录") : {};
   const fresh = Object.fromEntries(Object.entries(saved).filter(([, v]) => Date.now() - v.at < QUOTA_HOURS * 3600000).map(([k, v]) => [k, v.left]));
-  const limits = readLimits();
   return { told, saved, left: (e) => remaining(e, limits, told) ?? remaining(e, null, fresh) };
 }
 const saveQuota = ({ told, saved }) => {
@@ -196,9 +194,17 @@ export const hasSecret = (text) => SECRET.some((r) => r.test(text));
 const noSecret = (value, where) => {
   if (value && hasSecret(typeof value === "string" ? value : Object.values(value).flat().join("\n"))) stop(`${where}里像是有密钥或口令。任务正文会发给模型公司，请拿掉`);
 };
-const LOCAL = /(^|[\s"'`(（:：，、])(\/(Users|home|root|var|tmp|private|opt|srv|mnt|Volumes)\/|~\/|[A-Za-z]:\\|file:)/;
-const PRIVATE_URL = /^https?:\/\/([^/]*@|localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[|[^/:]+\.(local|internal|lan)\b)/i;
-const words = (t) => [t.goal, t.done, t.title].filter(Boolean).join("\n");
+const LOCAL = /(^|[^A-Za-z0-9_./-])(\/(Users|home|root|var|tmp|private|opt|srv|mnt|Volumes)\/|~[\\/]|[A-Za-z]:[\\/]|\\\\\w|file:|localhost\b|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+)/i;
+// 只认带正式域名的网址。纯数字地址、没有点的主机名和内网后缀都不算公开
+export function isPublicUrl(text) {
+  let url;
+  try { url = new URL(text); } catch { return false; }
+  return /^https?:$/.test(url.protocol) && !url.username && !url.password &&
+    /^([a-z0-9-]+\.)+[a-z][a-z0-9-]*[a-z0-9]$/i.test(url.hostname) && !/\.(local|localhost|internal|intranet|lan|home|corp|private|test|arpa)$/i.test(url.hostname);
+}
+const urlsIn = (text) => text.match(/[a-z][a-z0-9+.-]*:\/\/[^\s"'<>（）()，。、；]+/gi) ?? [];
+
+const words = (t) => [t.goal, t.done, t.title, t.subject].filter(Boolean).join("\n");
 export const looksRisky = (t) => RISKY.some((r) => r.test(words(t)));
 const isUrl = (s) => /^https?:\/\//i.test(s);
 
@@ -219,26 +225,33 @@ export function overlap(a, b) {
   const inside = (child, parent) => child === parent || child.startsWith(parent.endsWith(sep) ? parent : parent + sep);
   return inside(x, y) || inside(y, x);
 }
-const SKIP = [".git", "node_modules", ".venv", ".DS_Store"];
-// 目录里的软链接指向别处时，那边也算在占用范围里
+// 目录里的软链接指向别处时，那边也算在占用范围里。这里不跳过任何目录，node_modules 里常有指回项目的链接
 export function zone(paths) {
   const out = new Set(), queue = paths.map((p) => realPath(p));
   let count = 0;
   const visit = (path) => {
-    let info;
-    try { info = lstatSync(path); } catch { return; }
-    if (++count > 50000) stop("要改的范围太大，请写得小一点");
-    if (info.isSymbolicLink()) queue.push(realPath(path));
-    else if (info.isDirectory()) for (const name of readdirSync(path)) if (!SKIP.includes(name)) visit(join(path, name));
+    let entries;
+    try { entries = readdirSync(path, { withFileTypes: true }); } catch (error) {
+      if (["ENOENT", "ENOTDIR"].includes(error.code)) return;
+      stop(`看不全 ${path} 里有什么，没法确认会不会和别的活撞上。请把要改的范围写小一点`);
+    }
+    if ((count += entries.length) > 400000) stop("要改的范围太大，没法确认会不会和别的活撞上。请写得小一点");
+    for (const e of entries) {
+      if (e.isSymbolicLink()) queue.push(realPath(join(path, e.name)));
+      else if (e.isDirectory()) visit(join(path, e.name));
+    }
   };
   while (queue.length) {
     const next = queue.pop();
     if (out.has(next)) continue;
+    const covered = [...out].some((p) => next.startsWith(p + sep));
     out.add(next);
-    visit(next);
+    if (!covered) visit(next);
   }
   return [...out];
 }
+// 比对审查前后的文件时，不看这些目录
+const SKIP = [".git", "node_modules", ".venv", ".DS_Store"];
 const clash = (a, b) => a.find((x) => b.some((y) => overlap(x, y)));
 
 const list = (t, key) => {
@@ -285,9 +298,9 @@ export function normalize(plan, models, cwd = process.cwd()) {
     if (review && t.level === "double" && t.model) stop(`${t.id} 是两家各审各的，不能只点名一个模型`);
     const materials = list(t, "materials");
     if (t.role === "public") {
-      if (writes.length || materials.some((m) => !isUrl(m) || PRIVATE_URL.test(m))) stop(`${t.id} 是公开调研，只能给公开网址，不能给本机文件或内网地址，也不能改文件`);
+      if (writes.length || materials.some((m) => !isPublicUrl(m))) stop(`${t.id} 是公开调研，只能给公开网址，不能给本机文件或内网地址，也不能改文件`);
       if (list(t, "after").length) stop(`${t.id} 是公开调研，不能接在别的任务后面，免得把内部结果带出去`);
-      if (LOCAL.test(words(t))) stop(`${t.id} 是公开调研，正文里不能写本机路径`);
+      if (LOCAL.test(words(t)) || urlsIn(words(t)).some((u) => !isPublicUrl(u))) stop(`${t.id} 是公开调研，正文里不能写本机路径或内网地址`);
     }
     noSecret(t, `${t.id} `);
     const of = review ? list(t, "of") : [];
@@ -322,14 +335,16 @@ export function normalize(plan, models, cwd = process.cwd()) {
     subjects.add(sameName(t.subject));
   }
   for (const t of tasks) {
-    if (t.role === REVIEW) continue;
-    const words = looksRisky(t);
-    if (words && t.risk === "normal" && (typeof t.riskWhy !== "string" || !t.riskWhy.trim())) {
+    const review = t.role === REVIEW, risky = looksRisky(t);
+    if (risky && t.risk === "normal" && (typeof t.riskWhy !== "string" || !t.riskWhy.trim())) {
       stop(`${t.id} 的文字里提到了钱、权限、密钥、删数据、发布或发消息，却写了 risk 为 normal。请用 riskWhy 写清为什么不会动到这些，check 会把它列出来`);
     }
-    t.high = t.risk === "high" || (t.risk === undefined && words && t.writes.length > 0);
-    if (t.high && !tasks.some((r) => r.role === REVIEW && r.level === "double" && r.of.includes(t.id))) {
-      stop(`${t.id} 涉及钱、权限、密钥、删数据、对外发布或发消息，要在同一份计划里安排 level 为 double 的审查。${t.risk ? "" : "如果只是文字里提到，并不会动到这些，请写 risk 为 normal，再用 riskWhy 说明原因"}`);
+    t.high = t.risk === "high" || (t.risk === undefined && risky && (review || t.writes.length > 0));
+    const hint = t.risk ? "" : "如果只是文字里提到，并不会动到这些，请写 risk 为 normal，再用 riskWhy 说明原因";
+    if (!t.high) continue;
+    if (review && t.level !== "double") stop(`${t.id} 审的是高风险的事，level 要填 double。${hint}`);
+    if (!review && !tasks.some((r) => r.role === REVIEW && r.level === "double" && r.of.includes(t.id))) {
+      stop(`${t.id} 涉及钱、权限、密钥、删数据、对外发布或发消息，要在同一份计划里安排 level 为 double 的审查。${hint}`);
     }
   }
   return { goal: plan.goal.trim(), project, tasks };
@@ -378,7 +393,7 @@ export function fingerprint(paths) {
   return hash.digest("hex");
 }
 
-const sameName = (s) => s.normalize("NFC").trim().replace(/\s+/g, " ").toLowerCase();
+const sameName = (s) => s.normalize("NFC").replace(/\s+/g, "").toLowerCase();
 // 有一家给出结论就算一轮；全部作废的不算
 export function rounds(runs, project, subject) {
   let done = 0, open = null;
@@ -412,7 +427,7 @@ export function assign(plan, roster, models, { left: leftOf = () => null, runs =
       let wanted = task.effort ?? models.roles[role].effort;
       if (floor && EFFORTS.indexOf(wanted) < EFFORTS.indexOf(floor)) wanted = floor;
       if (skipped.length) notes.push(`${label} 改用 ${entry.model}，因为 ${skipped.join("，")}`);
-      return { model: entry.model, family: entry.family, vendor: entry.vendor, instance: entry.instance, driver: entry.driver, name: entry.name, only: entry.only, effortId: entry.effortId, effort: pickEffort(entry, wanted), left };
+      return { model: entry.model, family: entry.family, vendor: entry.vendor, instance: entry.instance, driver: entry.driver, name: entry.name, only: entry.only, named: entry.named, effortId: entry.effortId, effort: pickEffort(entry, wanted), left };
     }
     stop(`${label} 找不到额度够的模型：${skipped.join("，")}。${task.model ? "这是点名的模型，请告诉用户，不要自己换人" : "可以等额度恢复，或请用户决定"}`);
   };
@@ -510,36 +525,58 @@ function call(run, part, index) {
   };
 }
 
-// 前面几步都放行了，自己还没给出过参数，额度也够，才轮到它
+// 轮到谁由这里决定。每次给参数之前，重新查一遍额度、占用和审查对应的版本
 function release(run, quota) {
-  const models = catalog(), held = [];
-  const passed = (id) => run.parts.filter((p) => p.task === id).every((p) => p.result === "pass");
-  const ready = run.parts.filter((p) => {
-    if (p.result || p.readyAt) return false;
-    const task = run.tasks.find((t) => t.id === p.task);
-    if (!task.after.every(passed)) return false;
-    p.who.left = quota.left(p.who);
-    if (enough(p.who.left, models.reserve[task.priority])) return true;
-    held.push(p);
-    return false;
-  });
-  const calls = ready.map((p) => call(run, p, run.parts.indexOf(p)));
-  calls.forEach((c) => noSecret(c.args.task, `${c.part} 的任务正文`));
-  for (const part of ready) {
-    part.readyAt = new Date().toISOString();
-    const task = run.tasks.find((t) => t.id === part.task);
-    if (task.role === REVIEW) part.before = fingerprint(reviewed(run, task));
+  const models = catalog(), taskOf = (r, p) => r.tasks.find((t) => t.id === p.task), held = [];
+  const partsOf = (id) => run.parts.filter((p) => p.task === id);
+  const passed = (id) => partsOf(id).every((p) => p.result === "pass");
+  const running = [...loadRuns().filter((r) => r.id !== run.id), run].flatMap((r) => r.parts.filter((p) => p.readyAt && !p.result)
+    .map((p) => ({ name: r.id === run.id ? p.key : `批次 ${r.id} 的 ${p.key}`, area: zone(taskOf(r, p).writes) })));
+  const calls = [];
+  for (const task of run.tasks) {
+    const parts = partsOf(task.id);
+    if (parts.some((p) => p.result || p.readyAt) || !task.after.every(passed)) continue;
+    const hold = (why) => held.push({ parts, why: `${parts.map((p) => p.key).join("、")} 轮到了，但${why}` });
+    // 两家要审同一版，所以额度都够才一起派
+    for (const p of parts) p.who.left = quota.left(p.who);
+    const short = parts.filter((p) => !enough(p.who.left, models.reserve[task.priority]));
+    if (short.length) {
+      hold(`${short.map((p) => (p.who.left === null ? `不知道 ${p.who.instance} 还剩多少额度` : `${p.who.instance} 只剩 ${p.who.left}%`)).join("，")}。请用户看一眼 T3 Code 的 Usage 页，再加上 --quota ${short.map((p) => `${p.who.instance}=剩余百分比`).join(",")}`);
+      continue;
+    }
+    // 审过以后，除了接着它做的活，不该有别的改动
+    const stale = task.after.map((id) => run.tasks.find((t) => t.id === id)).find((r) => r.role === REVIEW && r.before !== fingerprint(reviewed(run, r)) &&
+      !run.parts.some((p) => p.readyAt && taskOf(run, p).writes.length && follows(run, p.task, r.id)));
+    if (stale) { hold(`${stale.id} 审过以后，文件又变了，那份结论对不上现在的文件。请登记成 cancelled，重新送审`); continue; }
+    const area = zone(task.writes);
+    const busy = running.map((r) => [r.name, clash(area, r.area)]).find(([, hit]) => hit);
+    if (busy) { hold(`它要改的 ${busy[1]} 正由 ${busy[0]} 占用，等那边做完`); continue; }
+    if (task.role === REVIEW) {
+      const files = reviewed(run, task);
+      if (!files.some((f) => existsSync(f))) { hold("要审的文件一个都不存在。先查清前一步到底改了什么，再登记成 cancelled，用 materials 指对文件重新送审"); continue; }
+      task.before = fingerprint(files);
+    }
+    for (const p of parts) {
+      const c = call(run, p, run.parts.indexOf(p));
+      noSecret(c.args.task, `${p.key} 的任务正文`);
+      p.readyAt = new Date().toISOString();
+      calls.push(c);
+    }
+    running.push({ name: task.id, area });
   }
   return { calls, held };
 }
+const follows = (run, id, target) => {
+  const { after } = run.tasks.find((t) => t.id === id);
+  return after.includes(target) || after.some((x) => follows(run, x, target));
+};
 function reviewed(run, task) {
   return [
     ...task.of.flatMap((id) => run.tasks.find((t) => t.id === id)?.writes ?? []),
     ...task.materials.filter((m) => !isUrl(m)).map((m) => resolve(run.project, m)),
   ];
 }
-const heldText = (run, held) => held.length ? `${held.map((p) => `${p.key} 轮到了，但 ${p.who.instance} ${p.who.left === null ? "的额度不知道" : `只剩 ${p.who.left}%`}`).join("\n")}
-先不派。请用户看一眼 T3 Code 的 Usage 页，再运行 legion next ${run.id} --quota 名称=剩余百分比。额度不够就等恢复，或登记成 cancelled，另写计划换人` : "";
+const heldText = (run, held) => held.length ? `${held.map((h) => h.why).join("\n")}\n先不派。处理好以后运行 legion next ${run.id}，额度不够又不想等，就登记成 cancelled，另写计划换人` : "";
 
 // ---------- 命令 ----------
 
@@ -550,10 +587,10 @@ const roster = () => {
 };
 const line = (w) => `${w.model}${w.effort ? ` · ${w.effort}` : ""}（${w.instance}${w.left === "ok" ? "，用户说额度够" : w.left === null || w.left === undefined ? "，额度未知" : `，剩 ${w.left}%`}）`;
 
-function prepare(file, opts) {
+function prepare(file, opts, limits) {
   const models = catalog();
   const plan = normalize(readJson(resolve(file), "计划"), models, dirname(resolve(file)));
-  const table = roster(), quota = quotaNow(opts, table);
+  const table = roster(), quota = quotaNow(opts, table, limits);
   const runs = loadRuns();
   const busy = conflicts(plan, runs);
   if (busy.length) stop(`${busy.join("\n")}\n先等它做完并登记，或把文件分开`);
@@ -598,7 +635,7 @@ const TARGETS = () => ({
   codex: join(process.env.CODEX_HOME || join(homedir(), ".codex"), "AGENTS.md"),
   antigravity: join(homedir(), ".gemini", "GEMINI.md"),
 });
-const ruleBlock = () => `${BEGIN}\n${readFileSync(join(REPO, "rules/main.md"), "utf8").replaceAll("{{REPO}}", REPO).trim()}\n${END}`;
+const ruleBlock = () => `${BEGIN}\n${readFileSync(join(REPO, "rules/main.md"), "utf8").replaceAll("\r\n", "\n").replaceAll("{{REPO}}", REPO).trim()}\n${END}`;
 
 const recordFile = () => join(STATE, "installed.json");
 const loadRecord = () => (existsSync(recordFile()) ? readJson(recordFile(), "安装记录") : {});
@@ -625,9 +662,10 @@ export function readRules(path) {
   return { path, file, raw, text };
 }
 
-function findBlock(text, name) {
+function findBlock(text, name, rec) {
   const [starts, ends] = [text.split(BEGIN).length - 1, text.split(END).length - 1];
-  if (!starts && !ends && !text.includes(TITLE)) return null;
+  // 整段删干净了就当没装过；只剩一部分，不能当成没装
+  if (!starts && !ends && !text.includes(TITLE.slice(3)) && !(rec && text.includes("bin/legion.mjs"))) return null;
   const [from, end] = [text.indexOf(BEGIN), text.indexOf(END)];
   const alone = (at, mark) => (at === 0 || text[at - 1] === "\n" || text[at - 1] === "\uFEFF") && /^(\r?\n|$)/.test(text.slice(at + mark.length));
   if (starts !== 1 || ends !== 1 || end < from || !alone(from, BEGIN) || !alone(end, END)) stop(`${name} 里 ai-legion 那一段的开头或结尾标记被改过，分不清哪些是你自己写的。请先手动整理这一段，再重新运行`);
@@ -638,7 +676,7 @@ const untouched = (current, rec, body, name) => {
 };
 // rec 记下当时加了什么，撤掉时照着去掉，别的字节不动
 export function addBlock(text, block, rec = null, name = "规则文件") {
-  const eol = text.includes("\r\n") ? "\r\n" : "\n", body = block.replaceAll("\n", eol), at = findBlock(text, name);
+  const eol = text.includes("\r\n") ? "\r\n" : "\n", body = block.replaceAll("\n", eol), at = findBlock(text, name, rec);
   if (at) {
     untouched(text.slice(at.from, at.to), rec, body, name);
     return { after: text.slice(0, at.from) + body + text.slice(at.to), rec: { created: false, lead: "", tail: "", ...rec, sha: sha(body) } };
@@ -647,7 +685,7 @@ export function addBlock(text, block, rec = null, name = "规则文件") {
   return { after: text + lead + body + eol, rec: { created: false, lead, tail: eol, sha: sha(body) } };
 }
 export function dropBlock(text, block, rec = null, name = "规则文件") {
-  const at = findBlock(text, name);
+  const at = findBlock(text, name, rec);
   if (!at) return text;
   const body = text.slice(at.from, at.to);
   untouched(body, rec, block.replaceAll("\n", body.includes("\r\n") ? "\r\n" : "\n"), name);
@@ -665,12 +703,23 @@ export function swapFile(file, before, after) {
   const moved = () => stop(`${file} 刚刚被别的程序改过，没有动它。请重新看一遍要改的内容`);
   if (before === null) {
     mkdirSync(dirname(file), { recursive: true });
-    try { writeFileSync(file, after, { mode: 0o600, flag: "wx" }); } catch (error) { if (error.code === "EEXIST") moved(); throw error; }
+    const draft = `${file}.ai-legion-new-${process.pid}`;
+    try {
+      writeFileSync(draft, after, { mode: 0o600, flag: "wx" });
+      // 先写完整再放过去；已经有同名文件就不放
+      try { linkSync(draft, file); } catch (error) {
+        if (error.code === "EEXIST") moved();
+        writeFileSync(file, after, { mode: 0o600, flag: "wx" });
+      }
+    } catch (error) { if (error.code === "EEXIST") moved(); throw error; } finally { rmSync(draft, { force: true }); }
     return;
   }
   const temp = `${file}.ai-legion-new-${process.pid}`, old = `${file}.ai-legion-old-${process.pid}`;
   try {
-    if (after !== null) writeFileSync(temp, after, { mode: statSync(file).mode & 0o777, flag: "wx" });
+    if (after !== null) {
+      writeFileSync(temp, after, { mode: 0o600, flag: "wx" });
+      chmodSync(temp, statSync(file).mode & 0o777);
+    }
     if (!sameRaw(readRaw(file), before)) moved();
     if (after === null) renameSync(file, old);
     else {
@@ -728,6 +777,8 @@ const commands = {
     if (!targets.length) stop("至少要在 T3 Code 里接通 Claude、Codex（ChatGPT）、Antigravity（Gemini）中的一家。只有别家的话，规则没有地方写，大部分活也没有模型能接");
     targets.push(...(opts.file ?? []).map((f) => resolve(f)));
     const block = ruleBlock(), record = loadRecord();
+    // 以前自选过的文件，更新时一起带上
+    targets.push(...Object.entries(record).filter(([file]) => readRaw(file)?.includes(BEGIN)).map(([file]) => file));
     const changes = eachOnce(targets).map((r) => {
       const { after, rec } = addBlock(r.text, block, record[r.file], r.path);
       return { ...r, after, rec: { ...rec, created: r.raw === null || rec.created } };
@@ -755,13 +806,24 @@ const commands = {
   uninstall(args, opts) {
     const record = loadRecord(), block = ruleBlock();
     const written = Object.entries(record).flatMap(([file, r]) => [file, r.path]);
-    const files = eachOnce([...written, ...Object.values(TARGETS()), join(dirname(TARGETS().codex), "AGENTS.override.md"), ...(opts.file ?? []).map((f) => resolve(f))]);
+    const files = eachOnce([...written, ...(opts.file ?? []).map((f) => resolve(f))]), skipped = [];
+    // 没有记录的只是顺便看一眼，读不了就跳过，不耽误撤掉别的
+    for (const f of [...Object.values(TARGETS()), join(dirname(TARGETS().codex), "AGENTS.override.md")]) {
+      try {
+        const r = readRules(f);
+        if (!files.some((x) => x.file === r.file)) files.push(r);
+      } catch (error) {
+        if (!(error instanceof Stop)) throw error;
+        skipped.push(`- ${error.message}`);
+      }
+    }
+    const aside = skipped.length ? `\n\n这些文件没有写入记录，也读不了，跳过了：\n${skipped.join("\n")}` : "";
     const changes = files.filter((r) => r.raw !== null).map((r) => {
       const after = dropBlock(r.text, block, record[r.file], r.path);
       return { ...r, after: after === "" && record[r.file]?.created ? null : after, rec: null };
     }).filter((c) => c.text !== c.after);
-    if (!changes.length) return "规则文件里没有 ai-legion 的内容。";
-    return applyChanges(changes, null, opts, `会从这些文件里去掉 ai-legion 那一段，其他内容不动：\n${changes.map((c) => `- ${c.path}${c.after === null ? "（当时新建的，里面没有别的内容，会删掉）" : ""}`).join("\n")}\n\n分工表和派活记录留在 ${STATE}，不需要的话由用户自己删。`);
+    if (!changes.length) return `规则文件里没有 ai-legion 的内容。${aside}`;
+    return applyChanges(changes, null, opts, `会从这些文件里去掉 ai-legion 那一段，其他内容不动：\n${changes.map((c) => `- ${c.path}${c.after === null ? "（当时新建的，里面没有别的内容，会删掉）" : ""}`).join("\n")}\n\n分工表和派活记录留在 ${STATE}，不需要的话由用户自己删。${aside}`);
   },
   roles() {
     const table = existsSync(join(STATE, "roster.json")) ? roster() : null;
@@ -770,28 +832,31 @@ const commands = {
   },
   check([file], opts) {
     if (!file) stop("用法：legion check 计划.json");
-    const ready = prepare(file, opts);
+    const ready = prepare(file, opts, readLimits());
     return `${ready.ask ? `计划没问题，还差一步：${ready.ask}` : "可以派。"}\n\n${describe(ready)}`;
   },
   start([file], opts) {
     if (!file) stop("用法：legion start 计划.json");
+    // 查用量可能要等几秒，放在排队之前；用户说过的额度在排队之后再读，免得用到旧的
+    const limits = readLimits();
     return withLock(() => {
-      const ready = prepare(file, opts);
+      const ready = prepare(file, opts, limits);
       if (ready.ask) stop(`还不能派。${ready.ask}`);
       const now = new Date();
       const run = {
         id: `${now.toISOString().slice(0, 16).replace(/[-:]/g, "").replace("T", "-")}-${randomBytes(4).toString("hex")}`,
         startedAt: now.toISOString(), goal: ready.plan.goal, project: ready.plan.project, tasks: ready.plan.tasks, parts: ready.parts,
       };
-      const { calls } = release(run, ready.quota);
+      const { calls, held } = release(run, ready.quota);
       saveQuota(ready.quota);
       saveRun(run);
-      return `批次 ${run.id}\n\n${describe(ready)}\n\n${showCalls(calls)}`;
+      return [`批次 ${run.id}`, describe(ready), calls.length || !held.length ? showCalls(calls) : "", heldText(run, held)].filter(Boolean).join("\n\n");
     });
   },
   next([id], opts) {
-    const quota = quotaNow(opts, roster());
+    const limits = readLimits();
     return withLock(() => {
+      const quota = quotaNow(opts, roster(), limits);
       const run = findRun(id), { calls, held } = release(run, quota);
       saveQuota(quota);
       saveRun(run);
@@ -813,21 +878,22 @@ const commands = {
     if (!RESULTS.includes(opts.result)) stop(`用法：legion done 批次 编号 --result ${RESULTS.join("|")} --note "做了什么，怎么验证的"`);
     noSecret(opts.note, "--note ");
     noSecret(opts.lesson, "--lesson ");
-    const quota = quotaNow(opts, roster());
+    const limits = readLimits();
     return withLock(() => {
+      const quota = quotaNow(opts, roster(), limits);
       const run = findRun(id), part = findPart(run, key), task = run.tasks.find((t) => t.id === part.task);
       if (part.result) stop(`${key} 已经登记过：${part.result}`);
       if (!part.readyAt && opts.result !== "cancelled") stop(`${key} 还没轮到。不做了请填 cancelled`);
       if (opts.result === "block" && task.role !== REVIEW) stop("block 只用于审查没放行。没做成请填 failed");
       if (["pass", "block"].includes(opts.result) && !opts.note?.trim()) stop("请用 --note 写一句做了什么、怎么验证的，后面的人要看");
-      if (task.role === REVIEW && ["pass", "block"].includes(opts.result) && fingerprint(reviewed(run, task)) !== part.before) {
+      if (task.role === REVIEW && ["pass", "block"].includes(opts.result) && fingerprint(reviewed(run, task)) !== task.before) {
         stop(`审查期间文件变了，这份结论对不上现在的文件。先查清是谁改的，把 ${key} 登记成 cancelled，再重新送审`);
       }
       Object.assign(part, { result: opts.result, endedAt: new Date().toISOString(), note: opts.note?.trim() ?? "", ...(opts.lesson ? { lesson: opts.lesson.trim() } : {}) });
       const { calls, held } = release(run, quota);
       saveQuota(quota);
       saveRun(run);
-      const left = openParts(run), stuck = left.filter((p) => !p.readyAt && !held.includes(p));
+      const left = openParts(run), stuck = left.filter((p) => !p.readyAt && !held.some((h) => h.parts.includes(p)));
       const out = [`${key} 已登记：${opts.result}。`];
       const twins = run.parts.filter((p) => p.task === part.task);
       if (twins.length > 1 && twins.every((p) => p.result)) out.push(verdict(task, twins));
