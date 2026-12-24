@@ -329,7 +329,7 @@ test("配置：先看后写，备份，软链接保留，内容变了确认码�
   assert.equal(readFileSync(real, "utf8"), "# 改过了\n");
   assert.ok(s.setup().ok);
   const text = readFileSync(link, "utf8");
-  assert.ok(text.startsWith("# 改过了\n") && text.includes(join(ROOT, "bin/legion.mjs")) && !text.includes("{{"));
+  assert.ok(text.startsWith("# 改过了\n") && text.includes(`${ROOT.replaceAll("\\", "/")}/bin/legion.mjs`) && !text.includes("{{"));
   assert.equal(realpathSync(link), real);
   const backups = join(s.home, ".ai-legion/backups");
   assert.equal(readFileSync(join(backups, readdirSync(backups)[0], "1-我的规则.md"), "utf8"), "# 改过了\n");

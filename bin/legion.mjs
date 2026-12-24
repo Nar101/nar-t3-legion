@@ -667,7 +667,7 @@ const TARGETS = () => ({
   codex: join(process.env.CODEX_HOME || join(homedir(), ".codex"), "AGENTS.md"),
   antigravity: join(homedir(), ".gemini", "GEMINI.md"),
 });
-const ruleBlock = () => `${BEGIN}\n${readFileSync(join(REPO, "rules/main.md"), "utf8").replaceAll("\r\n", "\n").replaceAll("{{REPO}}", REPO).trim()}\n${END}`;
+const ruleBlock = () => `${BEGIN}\n${readFileSync(join(REPO, "rules/main.md"), "utf8").replaceAll("\r\n", "\n").replaceAll("{{REPO}}", sep === "\\" ? REPO.replaceAll("\\", "/") : REPO).trim()}\n${END}`;
 
 const halfFile = () => join(STATE, "写到一半.json");
 const noHalf = () => {
