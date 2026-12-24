@@ -16,7 +16,7 @@
 2. 运行 `node --version`，需要 20 或更高，没有就请用户到 https://nodejs.org 安装。再运行 `git --version`，没有就请用户到 https://git-scm.com 安装。
 3. 把仓库下载到一个不会被清理的位置。规则里会写上这个位置，以后不要挪。
    ```
-   git clone https://github.com/Nar101/ai-legion "$HOME/.ai-legion/repo"
+   git clone https://github.com/Nar101/nar-t3-legion "$HOME/.ai-legion/repo"
    ```
    已经有这个目录：里面就是这个仓库，直接用，要更新看最后一节；是别的东西，就停下来问用户，不要覆盖。
 4. 调用 `orchestrator_capabilities`，把结果存成临时目录里的 `caps.json`，配完可以删。它默认可能只列一部分模型，要把每一家能派活的模型都列全。只需要下面这些字段，照抄，不要自己补。`options` 只留管思考强度的那一项，名字可能是 `reasoningEffort`、`effort` 或 `thought_level`，没有就写空数组。
