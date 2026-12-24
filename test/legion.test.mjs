@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -99,6 +99,7 @@ test("额度读数：取最紧的一条，过期的和别的模型的不算", ()
   const limits = { accounts: [{ driver: "codex", limits: { windows: [w(40), w(20), w(1, { resetsAt: "2000-01-01T00:00:00Z" }), w(0, { modelIds: ["别的"] })] } }] };
   assert.equal(remaining(sol, limits), 20);
   assert.equal(remaining({ ...sol, driver: "x" }, limits), null);
+  assert.equal(remaining(sol, { accounts: [{ driver: "codex", limits: { windows: [w(40), w(null)] } }] }), null);
   assert.equal(remaining(sol, { accounts: [limits.accounts[0], limits.accounts[0]] }), null);
   // 登录了两个账号，用量里只有一个：对不上名字就是不知道
   assert.equal(remaining({ ...sol, only: false }, limits), null);
@@ -131,6 +132,11 @@ test("计划：同一份文件不能同时改，等前一个做完就可以", ()
   mkdirSync(join(project, "web/node_modules/@me"), { recursive: true });
   symlinkSync("../../../src", join(project, "web/node_modules/@me/shared"));
   assert.throws(() => make(work("a", ["web"]), work("b", ["src/a.txt"])), /同时改/);
+  linkSync(join(project, "src/a.txt"), join(project, "twin.txt"));
+  assert.throws(() => make(work("a", ["twin.txt"]), work("b", ["src"])), /硬链接/);
+  // 两边的 .venv 指向同一个解释器，不算撞车
+  for (const d of ["p1", "p2"]) { mkdirSync(join(project, d, ".venv/bin"), { recursive: true }); symlinkSync(process.execPath, join(project, d, ".venv/bin/python")); }
+  assert.ok(make(work("a", ["p1"]), work("b", ["p2"])));
   assert.throws(() => make(work("a", ["src"], { isolated: true })), /不认识的字段/);
   assert.throws(() => make(work("a", ["src"], { materials: ["没有.md"] })), /不存在/);
   assert.ok(make(work("a", ["new.md"]), work("b", ["src"], { materials: ["new.md"], after: ["a"] })));
@@ -174,7 +180,7 @@ test("公开调研：任务单不带项目位置、总目标和内部结果", ()
   const make = (...tasks) => normalize({ goal: "g", project: s.project, tasks }, models);
   assert.throws(() => make(work("a", []), { ...look, after: ["a"] }), /不能接在/);
   for (const goal of ["看 /Users/me/x", "看 D:/work/x", "看 C:\\work", "看 \\\\nas\\x", "看 http://devbox:8080/x", "看 ~/x", "看 localhost:3000"]) assert.throws(() => make({ ...look, goal }), /本机路径/, goal);
-  for (const url of ["http://192.168.1.2/x", "http://devbox:8080", "https://a:b@example.com", "https://x.corp/", "http://[::1]/", "https://2130706433/"]) assert.throws(() => make({ ...look, materials: [url] }), /内网/, url);
+  for (const url of ["http://192.168.1.2/x", "http://devbox:8080", "https://a:b@example.com", "https://x.corp/", "https://example.com/s?q=file%3A%2F%2F%2FUsers%2Fme%2Fa.pdf", "https://example.com/s?q=%252FUsers%252Fme%252Fa", "https://example.com/?u=http%3A%2F%2Fdevbox%3A1", "http://[::1]/", "https://2130706433/"]) assert.throws(() => make({ ...look, materials: [url] }), /内网/, url);
   assert.ok(make({ ...look, goal: "看 https://example.com/home/a 和 D：怎么说", materials: ["https://news.example.co.uk/a?b=1"] }));
 });
 
@@ -190,6 +196,8 @@ test("规则文件：加上再撤掉，原来的字节一个不变", () => {
     assert.equal(dropBlock(two.after, block("二"), two.rec), text, JSON.stringify(text));
     if (text.includes("\r\n")) assert.doesNotMatch(two.after, /[^\r]\n/);
   }
+  const crlf = addBlock("一\n", block("一"));
+  assert.equal(dropBlock(crlf.after.replaceAll("\n", "\r\n"), block("一"), crlf.rec), "一\r\n");
   const { after, rec } = addBlock("# 我的", block("一"));
   assert.equal(dropBlock(`${after}后来写的\n`, block("一"), rec), "# 我的\n后来写的\n");
   assert.equal(dropBlock(`前面加的\n${after}`, block("一"), rec), "前面加的\n# 我的");
@@ -214,8 +222,12 @@ test("换文件：写之前别人刚保存过，就不动它", () => {
   assert.throws(() => swapFile(f, null, "我的"), /刚刚被/);
   assert.throws(() => swapFile(f, Buffer.from("旧的"), null), /刚刚被/);
   assert.equal(readFileSync(f, "utf8"), "新的");
+  const inode = lstatSync(f).ino;
   swapFile(f, Buffer.from("新的"), "我的");
   assert.equal(readFileSync(f, "utf8"), "我的");
+  assert.equal(lstatSync(f).ino, inode);
+  swapFile(f, Buffer.from("我的"), "短");
+  assert.equal(readFileSync(f, "utf8"), "短");
   assert.deepEqual(readdirSync(root).filter((n) => n.includes("ai-legion")), []);
 });
 
@@ -381,6 +393,57 @@ test("两家审同一版：额度都够才一起派；审过以后文件又变�
   assert.deepEqual(calls(s.run("next", id).out).map((c) => c.part), ["doc"]);
 });
 
+test("审过以后，别的批次改了文件，还在等的后几步不会用旧结论", () => {
+  const s = sandbox();
+  s.setup();
+  const review = { id: "chk", role: "review", of: ["pay"], level: "double", subject: "收款", goal: "审" };
+  const id = batch(s.run("start", s.plan([work("pay", ["src"], { risk: "high" }), review, work("doc", ["doc.md"], { after: ["chk"] }), work("last", ["z.md"], { after: ["chk", "doc"] })])).out);
+  const pass = (key) => s.run("done", id, key, "--result", "pass", "--note", "好").out;
+  pass("pay"); pass("chk.a"); pass("chk.b");
+  writeFileSync(join(s.project, "src/a.txt"), "别处改的");
+  assert.match(pass("doc"), /last? ?轮到了，但chk 审过以后/);
+});
+
+test("审查放行后，同一批里别的活又改了文件，收尾时要说出来", () => {
+  const s = sandbox();
+  s.setup();
+  const id = batch(s.run("start", s.plan([work("a", ["src"]), work("z", ["src"], { after: ["a"] }), { id: "r", role: "review", of: ["a"], level: "single", subject: "s", goal: "审" }])).out);
+  const pass = (key) => s.run("done", id, key, "--result", "pass", "--note", "好").out;
+  pass("a"); pass("r");
+  writeFileSync(join(s.project, "src/a.txt"), "2");
+  assert.match(pass("z"), /r 审过以后文件又变了/);
+});
+
+test("换到子目录开项目，轮次接着数", () => {
+  const s = sandbox();
+  s.setup();
+  mkdirSync(join(s.project, ".git"));
+  const tasks = [{ id: "r", role: "review", level: "single", subject: "s", goal: "审", materials: [join(s.project, "src/a.txt")] }];
+  assert.ok(s.run("start", s.plan(tasks)).ok);
+  const sub = join(s.root, "sub.json");
+  writeFileSync(sub, JSON.stringify({ goal: "g", project: join(s.project, "src"), tasks }));
+  assert.match(s.run("start", sub).out, /还没登记完/);
+});
+
+test("排队时目录换成了指到项目外的软链接，不派", () => {
+  const s = sandbox();
+  s.setup();
+  const id = batch(s.run("start", s.plan([work("a", ["src"]), work("b", ["conf/x.json"], { after: ["a"] })])).out);
+  mkdirSync(join(s.root, "外面"));
+  symlinkSync(join(s.root, "外面"), join(s.project, "conf"));
+  assert.match(s.run("done", id, "a", "--result", "pass", "--note", "好").out, /指到项目外面/);
+});
+
+test("排队时账号换了，用现在的账号对额度", () => {
+  const s = sandbox();
+  s.setup();
+  const id = batch(s.run("start", s.plan([work("a", ["src"]), work("b", ["b.md"], { after: ["a"] })])).out);
+  const file = join(s.home, ".ai-legion/roster.json"), table = JSON.parse(readFileSync(file, "utf8"));
+  delete table.found.sol;
+  writeFileSync(file, JSON.stringify(table));
+  assert.match(s.run("done", id, "a", "--result", "pass", "--note", "好").out, /b 轮到了，但不知道 codex/);
+});
+
 test("要审的文件一个都不存在，审查不开始", () => {
   const s = sandbox();
   s.setup();
@@ -396,6 +459,19 @@ test("登记以后才冒出来的软链接，给参数之前也会再查", () =>
   symlinkSync("../src", join(s.project, "links/x"));
   assert.match(s.run("done", id, "b", "--result", "pass", "--note", "好").out, /c 轮到了，但它要改的 .* 正由 a 占用/);
   assert.deepEqual(calls(s.run("done", id, "a", "--result", "pass", "--note", "好").out).map((c) => c.part), ["c"]);
+});
+
+test("撤掉：没写过的文件没有权限读，也不耽误", { skip: process.platform === "win32" || process.getuid?.() === 0 }, () => {
+  const s = sandbox({ providers: [claude] });
+  s.setup();
+  const other = join(s.home, ".codex/AGENTS.md");
+  mkdirSync(dirname(other));
+  writeFileSync(other, "别人的");
+  chmodSync(other, 0);
+  const off = s.run("uninstall");
+  assert.match(off.out, /跳过了[^]*读不了/);
+  assert.ok(s.run("uninstall", "--write", off.out.match(/--write (\w+)/)[1]).ok);
+  assert.ok(!existsSync(join(s.home, ".claude/CLAUDE.md")));
 });
 
 test("撤掉：没写过的文件读不了，只提示，不耽误别的；残留的旧段认得出来", () => {
