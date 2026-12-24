@@ -100,6 +100,10 @@ test("额度读数：取最紧的一条，过期的和别的模型的不算", ()
   assert.equal(remaining(sol, limits), 20);
   assert.equal(remaining({ ...sol, driver: "x" }, limits), null);
   assert.equal(remaining(sol, { accounts: [{ driver: "codex", limits: { windows: [w(40), w(null)] } }] }), null);
+  const part = (n) => ({ accounts: [{ driver: "codex", limits: { windows: [w(n), w(null)] } }] });
+  assert.equal(remaining(sol, part(2), {}, { codex: "ok" }), 2);
+  assert.equal(remaining(sol, part(40), {}, { codex: 30 }), 30);
+  assert.equal(remaining(sol, null, {}, { codex: "ok" }), "ok");
   assert.equal(remaining(sol, { accounts: [limits.accounts[0], limits.accounts[0]] }), null);
   // 登录了两个账号，用量里只有一个：对不上名字就是不知道
   assert.equal(remaining({ ...sol, only: false }, limits), null);
@@ -134,6 +138,15 @@ test("计划：同一份文件不能同时改，等前一个做完就可以", ()
   assert.throws(() => make(work("a", ["web"]), work("b", ["src/a.txt"])), /同时改/);
   linkSync(join(project, "src/a.txt"), join(project, "twin.txt"));
   assert.throws(() => make(work("a", ["twin.txt"]), work("b", ["src"])), /硬链接/);
+  // 依赖目录里：指回源码的单个文件算；都指向同一份装好的依赖不算
+  mkdirSync(join(project, "shared"));
+  writeFileSync(join(project, "shared/format.js"), "x");
+  mkdirSync(join(project, "app/node_modules/.bin"), { recursive: true });
+  symlinkSync("../../../shared/format.js", join(project, "app/node_modules/.bin/format"));
+  assert.throws(() => make(work("a", ["app"]), work("b", ["shared/format.js"])), /同时改/);
+  mkdirSync(join(project, "node_modules/.pnpm/x"), { recursive: true });
+  for (const d of ["k1", "k2"]) { mkdirSync(join(project, d, "node_modules"), { recursive: true }); symlinkSync("../../node_modules/.pnpm/x", join(project, d, "node_modules/x")); }
+  assert.ok(make(work("a", ["k1"]), work("b", ["k2"])));
   // 两边的 .venv 指向同一个解释器，不算撞车
   for (const d of ["p1", "p2"]) { mkdirSync(join(project, d, ".venv/bin"), { recursive: true }); symlinkSync(process.execPath, join(project, d, ".venv/bin/python")); }
   assert.ok(make(work("a", ["p1"]), work("b", ["p2"])));
@@ -180,7 +193,7 @@ test("公开调研：任务单不带项目位置、总目标和内部结果", ()
   const make = (...tasks) => normalize({ goal: "g", project: s.project, tasks }, models);
   assert.throws(() => make(work("a", []), { ...look, after: ["a"] }), /不能接在/);
   for (const goal of ["看 /Users/me/x", "看 D:/work/x", "看 C:\\work", "看 \\\\nas\\x", "看 http://devbox:8080/x", "看 ~/x", "看 localhost:3000"]) assert.throws(() => make({ ...look, goal }), /本机路径/, goal);
-  for (const url of ["http://192.168.1.2/x", "http://devbox:8080", "https://a:b@example.com", "https://x.corp/", "https://example.com/s?q=file%3A%2F%2F%2FUsers%2Fme%2Fa.pdf", "https://example.com/s?q=%252FUsers%252Fme%252Fa", "https://example.com/?u=http%3A%2F%2Fdevbox%3A1", "http://[::1]/", "https://2130706433/"]) assert.throws(() => make({ ...look, materials: [url] }), /内网/, url);
+  for (const url of ["http://192.168.1.2/x", "http://devbox:8080", "https://a:b@example.com", "https://x.corp/", "https://example.com/s?q=file%3A%2F%2F%2FUsers%2Fme%2Fa.pdf", "https://example.com/s?q=%252FUsers%252Fme%252Fa", "https://example.com/s?legacy=%E9&q=file%3A%2F%2F%2FUsers%2Fme%2Fa", "https://example.com/?u=http%3A%2F%2Fdevbox%3A1", "http://[::1]/", "https://2130706433/"]) assert.throws(() => make({ ...look, materials: [url] }), /内网/, url);
   assert.ok(make({ ...look, goal: "看 https://example.com/home/a 和 D：怎么说", materials: ["https://news.example.co.uk/a?b=1"] }));
 });
 
@@ -198,6 +211,8 @@ test("规则文件：加上再撤掉，原来的字节一个不变", () => {
   }
   const crlf = addBlock("一\n", block("一"));
   assert.equal(dropBlock(crlf.after.replaceAll("\n", "\r\n"), block("一"), crlf.rec), "一\r\n");
+  const mixed = addBlock("一\n", block("一")), later = addBlock(`${mixed.after}后来\r\n`, block("二"), mixed.rec);
+  assert.equal(dropBlock(later.after, block("二"), later.rec), "一\n后来\r\n");
   const { after, rec } = addBlock("# 我的", block("一"));
   assert.equal(dropBlock(`${after}后来写的\n`, block("一"), rec), "# 我的\n后来写的\n");
   assert.equal(dropBlock(`前面加的\n${after}`, block("一"), rec), "前面加的\n# 我的");
@@ -441,7 +456,7 @@ test("排队时账号换了，用现在的账号对额度", () => {
   const file = join(s.home, ".ai-legion/roster.json"), table = JSON.parse(readFileSync(file, "utf8"));
   delete table.found.sol;
   writeFileSync(file, JSON.stringify(table));
-  assert.match(s.run("done", id, "a", "--result", "pass", "--note", "好").out, /b 轮到了，但不知道 codex/);
+  assert.match(s.run("done", id, "a", "--result", "pass", "--note", "好").out, /b 轮到了，但gpt-6\.2-sol（codex） 已经不在分工表里/);
 });
 
 test("要审的文件一个都不存在，审查不开始", () => {
@@ -459,6 +474,27 @@ test("登记以后才冒出来的软链接，给参数之前也会再查", () =>
   symlinkSync("../src", join(s.project, "links/x"));
   assert.match(s.run("done", id, "b", "--result", "pass", "--note", "好").out, /c 轮到了，但它要改的 .* 正由 a 占用/);
   assert.deepEqual(calls(s.run("done", id, "a", "--result", "pass", "--note", "好").out).map((c) => c.part), ["c"]);
+});
+
+test("Windows 某些版本按路径查到的磁盘编号是 0，照样能写入和撤掉", () => {
+  const s = sandbox(), f = join(s.home, ".claude/CLAUDE.md"), preload = join(s.root, "dev0.mjs");
+  writeFileSync(f, "# 我的\r\n");
+  writeFileSync(preload, `import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module"; const o = fs.statSync; fs.statSync = (...a) => { const r = o(...a); if (r) r.dev = typeof r.dev === "bigint" ? 0n : 0; return r; }; syncBuiltinESMExports();`);
+  s.env.NODE_OPTIONS = `--import=${JSON.stringify(new URL(`file://${preload}`).href)}`;
+  assert.match(s.setup().out, /已写入/);
+  const off = s.run("uninstall").out.match(/--write (\w+)/)[1];
+  assert.match(s.run("uninstall", "--write", off).out, /已写入/);
+  assert.equal(readFileSync(f, "utf8"), "# 我的\r\n");
+});
+
+test("上次写到一半断了，先停下来让人核对", () => {
+  const s = sandbox();
+  assert.ok(s.setup().ok);
+  const half = join(s.home, ".ai-legion/写到一半.json");
+  assert.ok(!existsSync(half));
+  writeFileSync(half, JSON.stringify({ backup: "/备份", files: ["/规则"] }));
+  assert.match(s.run("uninstall").out, /中途断了/);
+  assert.match(s.run("setup", "--caps", join(s.root, "caps.json")).out, /中途断了/);
 });
 
 test("撤掉：没写过的文件没有权限读，也不耽误", { skip: process.platform === "win32" || process.getuid?.() === 0 }, () => {

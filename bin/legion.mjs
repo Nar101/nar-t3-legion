@@ -144,17 +144,22 @@ export function readLimits(run = () => execSync("t3 usage limits", { encoding: "
 }
 
 // 返回剩余百分比；"ok" 是用户看过说够用；null 是不知道
-export function remaining(entry, limits, manual = {}, now = Date.now()) {
+export function remaining(entry, limits, manual = {}, fresh = {}, now = Date.now()) {
   if (Object.hasOwn(manual, entry.instance)) return manual[entry.instance];
   const same = (limits?.accounts ?? []).filter((a) => a.driver === entry.driver);
   const named = same.filter((a) => entry.name && entry.named && a.displayName === entry.name);
   const account = same.length === 1 && entry.only ? same[0] : named.length === 1 ? named[0] : null;
-  if (!account) return null;
+  const before = Object.hasOwn(fresh, entry.instance) ? fresh[entry.instance] : null;
+  if (!account) return before;
   const windows = (account.limits?.windows ?? []).filter((w) =>
     !(w.resetsAt && Date.parse(w.resetsAt) <= now) && (!w.modelIds?.length || w.modelIds.includes(entry.model)));
-  if (windows.some((w) => !Number.isFinite(w.remainingPercent))) return null;
+  // 有一条线读不出来：没人说过够用就算不知道，说过也不能盖住已经读到的低额度
+  const read = windows.map((w) => w.remainingPercent).filter(Number.isFinite);
+  if (read.length < windows.length) {
+    return before === null || !read.length ? before : Math.min(...read, ...(before === "ok" ? [] : [before]));
+  }
   // 一个账号里几条额度线都要够，取最紧的
-  return windows.length ? Math.min(...windows.map((w) => w.remainingPercent)) : null;
+  return read.length ? Math.min(...read) : before;
 }
 const enough = (left, line) => left === "ok" || (left !== null && left > line);
 
@@ -167,7 +172,7 @@ function quotaNow(opts, table, limits) {
   const fresh = Object.fromEntries(Object.entries(saved).filter(([, v]) => Date.now() - v.at < QUOTA_HOURS * 3600000).map(([k, v]) => [k, v.left]));
   // 登记以后账号可能增减过，按现在的分工表重新对一遍
   const now = (e) => Object.values(table.found).flat().find((x) => x.instance === e.instance && x.model === e.model);
-  return { told, saved, left: (e) => (now(e) ? remaining(now(e), limits, told) ?? remaining(now(e), null, fresh) : null) };
+  return { told, saved, gone: (e) => !now(e), left: (e) => (now(e) ? remaining(now(e), limits, told, fresh) : null) };
 }
 const saveQuota = ({ told, saved }) => {
   if (Object.keys(told).length) saveJson(quotaFile(), { ...saved, ...Object.fromEntries(Object.entries(told).map(([k, left]) => [k, { left, at: Date.now() }])) });
@@ -198,12 +203,16 @@ const noSecret = (value, where) => {
 };
 const LOCAL = /(^|[^A-Za-z0-9_./-])(\/(Users|home|root|var|tmp|private|opt|srv|mnt|Volumes)\/|~[\\/]|[A-Za-z]:[\\/]|\\\\\w|file:|localhost\b|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+)/i;
 // 只认带正式域名的网址。纯数字地址、没有点的主机名和内网后缀都不算公开
+// 有的编码解不开（比如 GBK），也不能让整串都不解
+const unescapeLoose = (text) => text.replace(/(%[0-9a-f]{2})+/gi, (part) => {
+  try { return decodeURIComponent(part); } catch { return Buffer.from(part.replaceAll("%", ""), "hex").toString("latin1"); }
+});
 export function isPublicUrl(text) {
   let url;
   try { url = new URL(text); } catch { return false; }
   // 搜索链接里可能带着本机路径，解开编码再看
   let extra = url.search + url.hash;
-  for (let i = 0; i < 3; i++) try { extra = decodeURIComponent(extra.replaceAll("+", " ")); } catch { break; }
+  for (let i = 0; i < 3; i++) extra = unescapeLoose(extra.replaceAll("+", " "));
   if (LOCAL.test(extra) || urlsIn(extra.slice(1)).some((u) => !isPublicUrl(u))) return false;
   return /^https?:$/.test(url.protocol) && !url.username && !url.password &&
     /^([a-z0-9-]+\.)+[a-z][a-z0-9-]*[a-z0-9]$/i.test(url.hostname) && !/\.(local|localhost|internal|intranet|lan|home|corp|private|test|arpa)$/i.test(url.hostname);
@@ -233,12 +242,14 @@ export function overlap(a, b) {
 }
 // 依赖和缓存。比对审查前后的文件时不看这些
 const SKIP = [".git", "node_modules", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".DS_Store"];
+const inProject = (path, project) => { const rel = relative(project, path); return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel); };
 // 一组位置实际会碰到哪些地方。目录里的软链接指向别处，那边也算；同一份文件的几个硬链接，用文件编号认出来
-export function zone(paths) {
+export function zone(paths, project) {
   const out = new Set(), queue = paths.map((p) => realPath(p));
   let count = 0;
-  const number = (path) => { const i = statSync(path, { throwIfNoEntry: false }); if (i?.isFile() && i.nlink > 1) out.add(`文件编号:${i.dev}:${i.ino}`); };
-  // deps：在依赖目录里。常有指回项目的目录链接，要跟；指向单个文件的多半是公用的解释器，不跟
+  const number = (path) => { const i = statSync(path, { throwIfNoEntry: false, bigint: true }); if (i?.isFile() && i.nlink > 1n) out.add(`文件编号:${i.dev}:${i.ino}`); };
+  // deps：在依赖目录里。指回自己源码的链接要跟；指向装好的依赖，或项目外的单个文件（多半是解释器）不跟
+  const matters = (target) => !target.split(sep).some((name) => SKIP.includes(name)) && (inProject(target, project) || statSync(target, { throwIfNoEntry: false })?.isDirectory());
   const visit = (path, deps) => {
     let entries;
     try { entries = readdirSync(path, { withFileTypes: true }); } catch (error) {
@@ -249,7 +260,7 @@ export function zone(paths) {
     if ((count += entries.length) > 400000) stop("要改的范围太大，没法确认会不会和别的活撞上。请写得小一点");
     for (const e of entries) {
       const full = join(path, e.name), inner = deps || SKIP.includes(e.name);
-      if (e.isSymbolicLink()) { if (!inner || statSync(full, { throwIfNoEntry: false })?.isDirectory()) queue.push(realPath(full)); }
+      if (e.isSymbolicLink()) { const target = realPath(full); if (!inner || matters(target)) queue.push(target); }
       else if (e.isDirectory()) visit(full, inner);
       else if (!inner) number(full);
     }
@@ -263,8 +274,12 @@ export function zone(paths) {
   }
   return [...out];
 }
-const spot = (hit) => (hit.startsWith("文件编号:") ? "同一份文件（两个名字，硬链接）" : hit);
-const clash = (a, b) => a.find((x) => b.some((y) => overlap(x, y)));
+const spot = (hit) => (isNumber(hit) ? "同一份文件（两个名字，硬链接）" : hit);
+const isNumber = (x) => x.startsWith("文件编号:");
+const clash = (a, b) => {
+  const numbers = new Set(b.filter(isNumber)), places = b.filter((x) => !isNumber(x));
+  return a.find((x) => (isNumber(x) ? numbers.has(x) : places.some((y) => overlap(x, y))));
+};
 
 const list = (t, key) => {
   const v = t[key] ?? [];
@@ -298,8 +313,7 @@ export function normalize(plan, models, cwd = process.cwd()) {
     const review = t.role === REVIEW;
     const writes = list(t, "writes").map((w) => {
       const full = realPath(isAbsolute(w) ? w : resolve(project, w));
-      const rel = relative(project, full);
-      if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) stop(`${t.id} 要改的位置在项目外面：${w}`);
+      if (!inProject(full, project)) stop(`${t.id} 要改的位置在项目外面：${w}`);
       return full;
     });
     if (review && writes.length) stop(`${t.id} 是审查，只看不改，不能填 writes`);
@@ -310,7 +324,7 @@ export function normalize(plan, models, cwd = process.cwd()) {
     if (review && t.level === "double" && t.model) stop(`${t.id} 是两家各审各的，不能只点名一个模型`);
     const materials = list(t, "materials");
     if (t.role === "public") {
-      if (writes.length || materials.some((m) => !isPublicUrl(m))) stop(`${t.id} 是公开调研，只能给公开网址，不能给本机文件或内网地址，网址里也不能带着这些，也不能改文件`);
+      if (writes.length || materials.some((m) => !isPublicUrl(m))) stop(`${t.id} 是公开调研，只能给公开网址，不能给本机文件或内网地址，网址里也不能带着这些（可以去掉问号后面的部分），也不能改文件`);
       if (list(t, "after").length) stop(`${t.id} 是公开调研，不能接在别的任务后面，免得把内部结果带出去`);
       if (LOCAL.test(words(t)) || urlsIn(words(t)).some((u) => !isPublicUrl(u))) stop(`${t.id} 是公开调研，正文里不能写本机路径或内网地址`);
     }
@@ -328,7 +342,7 @@ export function normalize(plan, models, cwd = process.cwd()) {
     return before.get(id);
   };
   tasks.forEach((t) => walk(t.id));
-  const zones = new Map(tasks.map((t) => [t.id, zone(t.writes)]));
+  const zones = new Map(tasks.map((t) => [t.id, zone(t.writes, project)]));
   for (const [i, a] of tasks.entries()) for (const b of tasks.slice(i + 1)) {
     if (before.get(a.id).has(b.id) || before.get(b.id).has(a.id)) continue;
     const hit = clash(zones.get(a.id), zones.get(b.id));
@@ -476,9 +490,9 @@ export function assign(plan, roster, models, { left: leftOf = () => null, runs =
 }
 
 function conflicts(plan, runs) {
-  const out = [], mine = plan.tasks.map((t) => [t, zone(t.writes)]);
+  const out = [], mine = plan.tasks.map((t) => [t, zone(t.writes, plan.project)]);
   for (const run of runs) for (const part of openParts(run)) {
-    const theirs = zone(run.tasks.find((t) => t.id === part.task).writes);
+    const theirs = zone(run.tasks.find((t) => t.id === part.task).writes, run.project);
     for (const [task, area] of mine) {
       const hit = clash(area, theirs);
       if (hit) out.push(`${task.id} 要改的 ${spot(hit)} 正由批次 ${run.id} 的 ${part.key} 占用`);
@@ -551,7 +565,7 @@ function release(run, quota) {
   const partsOf = (id) => run.parts.filter((p) => p.task === id);
   const passed = (id) => partsOf(id).every((p) => p.result === "pass");
   const running = [...loadRuns().filter((r) => r.id !== run.id), run].flatMap((r) => r.parts.filter((p) => p.readyAt && !p.result)
-    .map((p) => ({ name: r.id === run.id ? p.key : `批次 ${r.id} 的 ${p.key}`, area: zone(taskOf(r, p).writes) })));
+    .map((p) => ({ name: r.id === run.id ? p.key : `批次 ${r.id} 的 ${p.key}`, area: zone(taskOf(r, p).writes, r.project) })));
   const calls = [];
   for (const task of run.tasks) {
     const parts = partsOf(task.id);
@@ -559,6 +573,8 @@ function release(run, quota) {
     const hold = (why) => held.push({ parts, why: `${parts.map((p) => p.key).join("、")} 轮到了，但${why}` });
     // 两家要审同一版，所以额度都够才一起派
     for (const p of parts) p.who.left = quota.left(p.who);
+    const gone = parts.filter((p) => quota.gone(p.who));
+    if (gone.length) { hold(`${gone.map((p) => `${p.who.model}（${p.who.instance}）`).join("、")} 已经不在分工表里。请登记成 cancelled，重新写计划`); continue; }
     const short = parts.filter((p) => !enough(p.who.left, models.reserve[task.priority]));
     if (short.length) {
       hold(`${short.map((p) => (p.who.left === null ? `不知道 ${p.who.instance} 还剩多少额度` : `${p.who.instance} 只剩 ${p.who.left}%`)).join("，")}。请用户看一眼 T3 Code 的 Usage 页，再加上 --quota ${short.map((p) => `${p.who.instance}=剩余百分比`).join(",")}`);
@@ -566,9 +582,9 @@ function release(run, quota) {
     }
     const stale = task.after.map((id) => run.tasks.find((t) => t.id === id)).find((r) => r.role === REVIEW && r.before !== fingerprint(reviewed(run, r)));
     if (stale) { hold(`${stale.id} 审过以后，文件又变了，那份结论对不上现在的文件。请登记成 cancelled，重新送审`); continue; }
-    const strayed = task.writes.find((w) => !within(realPath(w), run.project));
+    const strayed = task.writes.find((w) => !inProject(realPath(w), run.project));
     if (strayed) { hold(`${strayed} 现在指到项目外面去了。先查清是谁改的，要改那边就登记成 cancelled，另写计划`); continue; }
-    const area = zone(task.writes);
+    const area = zone(task.writes, run.project);
     const busy = running.map((r) => [r.name, clash(area, r.area)]).find(([, hit]) => hit);
     if (busy) { hold(`它要改的 ${spot(busy[1])} 正由 ${busy[0]} 占用，等那边做完`); continue; }
     if (task.role === REVIEW) {
@@ -586,7 +602,6 @@ function release(run, quota) {
   }
   return { calls, held };
 }
-const within = (path, project) => overlap(path, project) && fold(path).length >= fold(project).length;
 function reviewed(run, task) {
   return [
     ...task.of.flatMap((id) => run.tasks.find((t) => t.id === id)?.writes ?? []),
@@ -654,6 +669,12 @@ const TARGETS = () => ({
 });
 const ruleBlock = () => `${BEGIN}\n${readFileSync(join(REPO, "rules/main.md"), "utf8").replaceAll("\r\n", "\n").replaceAll("{{REPO}}", REPO).trim()}\n${END}`;
 
+const halfFile = () => join(STATE, "写到一半.json");
+const noHalf = () => {
+  if (!existsSync(halfFile())) return;
+  const { backup, files } = readJson(halfFile(), "上次的记录");
+  stop(`上次写规则文件时中途断了。请对照备份 ${backup} 检查这些文件，缺了的补回来：${files.join("、")}。确认没问题以后，删掉 ${halfFile()} 再来`);
+};
 const recordFile = () => join(STATE, "installed.json");
 const loadRecord = () => (existsSync(recordFile()) ? readJson(recordFile(), "安装记录") : {});
 
@@ -708,9 +729,10 @@ export function dropBlock(text, block, rec = null, name = "规则文件") {
   untouched(body, rec, block.replaceAll("\n", body.includes("\r\n") ? "\r\n" : "\n"), name);
   let [head, rest] = [text.slice(0, at.from), text.slice(at.to)];
   // 整个文件后来换过换行符的话，按现在的来
-  const eol = body.includes("\r\n") ? "\r\n" : "\n", [lead, tail] = [rec?.lead ?? "", rec?.tail ?? ""].map((x) => x.replace(/\r?\n/g, eol));
-  if (lead && head.endsWith(lead)) head = head.slice(0, -lead.length);
-  if (tail && rest.startsWith(tail)) rest = rest.slice(tail.length);
+  const eol = body.includes("\r\n") ? "\r\n" : "\n", fit = (x = "", has) => [x, x.replace(/\r?\n/g, eol)].find((y) => y && has(y)) ?? "";
+  const lead = fit(rec?.lead, (x) => head.endsWith(x) && !(x[0] === "\n" && head.at(-x.length - 1) === "\r")), tail = fit(rec?.tail, (x) => rest.startsWith(x));
+  if (lead) head = head.slice(0, -lead.length);
+  if (tail) rest = rest.slice(tail.length);
   // 用户后来在下面接着写了，别和上面粘成一行
   return head + (head && rest && !head.endsWith("\n") ? eol : "") + rest;
 }
@@ -748,10 +770,14 @@ export function swapFile(file, before, after) {
   const next = Buffer.from(after), fd = openSync(file, "r+");
   try {
     if (!sameRaw(readFileSync(fd), before)) moved();
-    try { put(fd, next); } catch (error) { put(fd, before); throw error; }
-    // 别的程序刚好换成了新文件：我们写的是旧的那份，新的没有动到
-    const [mine, now] = [fstatSync(fd), statSync(file, { throwIfNoEntry: false })];
-    if (!now || now.ino !== mine.ino || now.dev !== mine.dev) moved();
+    try { put(fd, next); } catch (error) { try { put(fd, before); } catch { error.halfway = true; } throw error; }
+    // 别的程序刚好换成了新文件：我们写的是旧的那份，新的没有动到。两边都用打开的文件来比，Windows 上按路径查到的编号对不上
+    let again = null;
+    try {
+      again = openSync(file, "r");
+      const [mine, now] = [fd, again].map((x) => fstatSync(x, { bigint: true }));
+      if (now.ino !== mine.ino || now.dev !== mine.dev) moved();
+    } catch (error) { if (error.code === "ENOENT") moved(); throw error; } finally { if (again !== null) closeSync(again); }
   } finally { closeSync(fd); }
 }
 
@@ -774,17 +800,21 @@ function applyChanges(changes, extra, opts, next) {
   for (const c of changes) if (c.rec) record[c.file] = { path: c.path, ...c.rec };
   if (changes.length) saveJson(recordFile(), record);
   const written = [];
+  let current;
+  // 写到一半断电或被强行结束，下次能认出来
+  if (changes.length) saveJson(halfFile(), { backup: folder, files: changes.map((c) => c.file) });
   try {
-    for (const c of changes) { swapFile(c.file, c.raw, c.after); written.push(c); }
+    for (const c of changes) { current = c.file; swapFile(c.file, c.raw, c.after); written.push(c); }
   } catch (error) {
     // 有一个没写成，就把前面写好的都退回去
-    const stuck = [];
+    const stuck = error.halfway ? [current] : [];
     for (const c of written.reverse()) try { swapFile(c.file, c.after === null ? null : Buffer.from(c.after), c.raw); } catch { stuck.push(c.file); }
-    if (!stuck.length) saveJson(recordFile(), old);
+    if (!stuck.length) { saveJson(recordFile(), old); rmSync(halfFile(), { force: true }); }
     stop(`${error.message}\n${stuck.length ? `这些文件没能退回，请对照备份 ${folder} 处理：${stuck.join("、")}` : "这次什么都没改。"}`);
   }
   for (const c of changes) if (!c.rec) delete record[c.file];
   if (changes.length) saveJson(recordFile(), record);
+  rmSync(halfFile(), { force: true });
   return saved.length ? `已写入。原来的内容备份在 ${folder}` : "已写入。";
 }
 const eachOnce = (paths) => {
@@ -794,6 +824,7 @@ const eachOnce = (paths) => {
 
 const commands = {
   setup(args, opts) {
+    noHalf();
     if (!opts.caps) stop("用法：legion setup --caps 能力清单.json。清单怎么来见 SETUP.md 第 1 步");
     const models = catalog();
     const table = buildRoster(models, readJson(resolve(opts.caps), "能力清单"));
@@ -829,6 +860,7 @@ const commands = {
     return result;
   },
   uninstall(args, opts) {
+    noHalf();
     const record = loadRecord(), block = ruleBlock();
     const written = Object.entries(record).flatMap(([file, r]) => [file, r.path]);
     const files = eachOnce([...written, ...(opts.file ?? []).map((f) => resolve(f))]), skipped = [];
