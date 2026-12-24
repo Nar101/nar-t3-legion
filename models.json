@@ -1,6 +1,6 @@
 {
   "asOf": "2026-12-24",
-  "note": "模型档案。families 写每个模型拿手什么、给它派活时要交代什么；roles 写每种活先找谁、找不到再找谁。先后来自作者自己的使用，不是排行榜。可以按你的经验改，改完重新跑一次 setup。",
+  "note": "模型档案。families 写每个模型拿手什么、给它派活时要交代什么；roles 写每种活先找谁、找不到再找谁。先后来自作者自己的使用，不是排行榜。想按自己的经验改，写在 ~/.ai-legion/models.json 里，做法见 SETUP.md。",
   "families": {
     "opus":     { "vendor": "anthropic", "match": "^claude-opus-",       "fit": "精细的画面和动效，复杂的前端页面，独立出方案", "brief": "给原始要求和限制，让它指出要求里互相矛盾的地方。" },
     "sonnet":   { "vendor": "anthropic", "match": "^claude-sonnet-",     "fit": "照着设计稿写前端页面，逐字逐句改稿，当第二位审查", "brief": "给设计稿、组件规范和状态，限定改动范围，要求真的点一遍。" },
@@ -26,7 +26,7 @@
     "writing":       { "use": "写文案、改稿",                         "effort": "medium", "from": ["neon", "sonnet", "opus", "sol"] },
     "fresh-eyes":    { "use": "替第一次来的人先看一遍",               "effort": "high",   "from": ["neon", "sol", "sonnet", "opus"] },
     "research":      { "use": "查一手资料，归纳证据",                 "effort": "medium", "from": ["sol", "neon", "sonnet", "opus", "astra"] },
-    "public":        { "use": "查公开讨论，只给公开材料",             "effort": "medium", "from": ["grok", "sol", "neon", "sonnet"] },
+    "public":        { "use": "查公开讨论，任务单里只写公开的问题和网址",             "effort": "medium", "from": ["grok", "sol", "neon", "sonnet"] },
     "batch":         { "use": "模板定好以后批量整理",                 "effort": "medium", "from": ["hydrogen", "helium", "luna", "haiku", "terra", "sol", "sonnet", "neon"] },
     "review":        { "use": "审查，只看不改",                       "effort": "high",   "from": ["sol", "sonnet", "opus", "astra", "neon"] },
     "review-second": { "use": "高风险时的第二家审查，必须是另一家公司", "effort": "high",   "from": ["sonnet", "sol", "opus", "neon", "carbon", "astra"] }
